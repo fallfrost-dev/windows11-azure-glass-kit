@@ -1,0 +1,209 @@
+diff --git a/src/i18n/lang/keys.txt b/src/i18n/lang/keys.txt
+index 758c0c2..555843d 100644
+--- a/src/i18n/lang/keys.txt
++++ b/src/i18n/lang/keys.txt
+@@ -282,6 +282,7 @@ Line on Show desktop
+ Links
+ Live captions
+ Loading controls…
++Live
+ Local Security Policy
+ Location
+ Lock screen
+diff --git a/src/i18n/lang/vi.txt b/src/i18n/lang/vi.txt
+index 3203d77..7ba8496 100644
+--- a/src/i18n/lang/vi.txt
++++ b/src/i18n/lang/vi.txt
+@@ -253,6 +253,7 @@ LibreOffice took too long	LibreOffice mất quá nhiều thời gian
+ Light	Sáng
+ Line on Show desktop	Đường kẻ khi Hiện màn hình nền
+ Links	Liên kết
++Live	Động
+ Live captions	Phụ đề trực tiếp
+ Loading controls…	Đang tải các điều khiển…
+ Location	Vị trí
+diff --git a/src/wallpaper/mod.rs b/src/wallpaper/mod.rs
+index 58b1a19..6fc12ee 100644
+--- a/src/wallpaper/mod.rs
++++ b/src/wallpaper/mod.rs
+@@ -5,6 +5,7 @@
+ 
+ pub mod colours;
+ pub mod desk;
++pub mod engine;
+ pub mod panel;
+ pub mod sources;
+ 
+@@ -298,6 +299,33 @@ pub fn look(tx: EventSender, section: Section, refresh: bool, open: Arc<AtomicBo
+         if !refresh && !open.load(Ordering::Relaxed) {
+             return;
+         }
++        if section == Section::Live {
++            let entries = engine::entries();
++            let pics: Vec<Picture> = entries.iter().map(|e| Picture { id: e.id.clone(), title: e.title.clone() }).collect();
++            let _ = write_json(&list_file(Section::Live), &Listed { day: Day::today().number(), pictures: pics.clone() });
++            send(&tx, News::Pictures(Section::Live, pics));
++            if let Some(active) = engine::active_id() {
++                send(&tx, News::Current(Pick::Picture(active)));
++            }
++            // Stream cached thumbnails first, then decode missing previews into cache.
++            for e in entries.iter().take_while(|_| open.load(Ordering::Relaxed)) {
++                let small = small_file(&e.id);
++                if small.exists() {
++                    send_thumb(&tx, Pick::Picture(e.id.clone()), &small);
++                    continue;
++                }
++                if let Ok(bytes) = std::fs::read(&e.preview) {
++                    let part = small.with_extension("part");
++                    if save_cut(&bytes, THUMB, &part).is_ok() && std::fs::rename(&part, &small).is_ok() {
++                        send_thumb(&tx, Pick::Picture(e.id.clone()), &small);
++                    } else if let Ok((w, h, px)) = decode_pixels(&bytes, THUMB.0) {
++                        send(&tx, News::Thumb(Pick::Picture(e.id.clone()), Pixels { w, h, px }));
++                    }
++                }
++            }
++            send(&tx, News::Looked(Section::Live, Ok(())));
++            return;
++        }
+         let known: Listed = read_json(&list_file(section));
+         send(&tx, News::Pictures(section, known.pictures.clone()));
+         let kept: Kept = read_json("kept.json");
+@@ -450,10 +478,15 @@ pub fn choose(tx: EventSender, pick: Pick, size: (u32, u32)) {
+         let _one = JOB.lock().unwrap_or_else(|e| e.into_inner());
+         let done = match &pick {
+             Pick::Yours => put_back(),
++            Pick::Picture(id) if id.starts_with("we-") => engine::apply(id, size),
+             Pick::Picture(id) => Net::new().map_err(|_| OFFLINE.to_string()).and_then(|net| put_up(&net, id, size).map(|_| ())),
+         };
+         if done.is_ok() {
+-            after_change(&tx);
++            if matches!(&pick, Pick::Picture(id) if id.starts_with("we-")) {
++                send(&tx, News::Current(pick.clone()));
++            } else {
++                after_change(&tx);
++            }
+         }
+         send(&tx, News::Changed(done));
+     });
+@@ -472,6 +505,9 @@ pub fn daily(tx: EventSender, section: Section, size: (u32, u32)) {
+ }
+ 
+ fn put_up_todays(section: Section, size: (u32, u32)) -> Result<bool, String> {
++    if section == Section::Live {
++        return Ok(false);
++    }
+     let net = Net::new().map_err(|_| OFFLINE)?;
+     let listed = todays(&net, section, size)?;
+     let first = listed.pictures.first().ok_or(OFFLINE)?;
+diff --git a/src/wallpaper/panel.rs b/src/wallpaper/panel.rs
+index 6cef431..442577e 100644
+--- a/src/wallpaper/panel.rs
++++ b/src/wallpaper/panel.rs
+@@ -130,10 +130,13 @@ fn daily_due(last: Option<(u64, i64, Section)>, now: u64, today: i64, section: S
+     last.is_none_or(|(at, day, s)| day != today || s != section || now.saturating_sub(at) >= FRESH_MS)
+ }
+ 
+-/// The cards in order: today's picture, the user's own under it, the rest.
+-fn cards(pictures: &[Picture]) -> Vec<Pick> {
++/// The cards in order: for Live (Wallpaper Engine), all local scenes; otherwise
++/// today's picture, the user's own under it, then the rest.
++fn cards(section: Section, pictures: &[Picture]) -> Vec<Pick> {
+     let mut out: Vec<Pick> = pictures.iter().map(|p| Pick::Picture(p.id.clone())).collect();
+-    out.insert(out.len().min(1), Pick::Yours);
++    if section != Section::Live {
++        out.insert(out.len().min(1), Pick::Yours);
++    }
+     out
+ }
+ 
+@@ -393,6 +396,7 @@ impl Panel for WallPanel {
+         let theme = p.theme.clone();
+         self.draw_head(p, RectF { h: HEAD_H, y: area.y - 4.0, ..area }, &theme, hits);
+         let strip = RectF { y: area.y + HEAD_H, h: area.h - HEAD_H, ..area };
++        let section = self.section;
+         let shelf = self.shelf();
+         if shelf.pictures.is_empty() {
+             self.draw_empty(p, strip, &theme, hits);
+@@ -401,7 +405,7 @@ impl Panel for WallPanel {
+             }
+             return;
+         }
+-        let cards = cards(&shelf.pictures);
++        let cards = cards(section, &shelf.pictures);
+         shelf.scroll = shelf.scroll.clamp(0.0, max_scroll(cards.len(), strip));
+         crate::ui::scroll::report(strip, shelf.scroll, strip.w + max_scroll(cards.len(), strip), true, WHEEL_STEP);
+         let scroll = shelf.scroll;
+@@ -409,7 +413,7 @@ impl Panel for WallPanel {
+         for (i, pick) in cards.iter().enumerate() {
+             let r = card_rect(i, strip, scroll);
+             if let Some(seen) = visible(r, strip) {
+-                self.draw_card(p, r, pick, i == 0, &theme);
++                self.draw_card(p, r, pick, section != Section::Live && i == 0, &theme);
+                 hits.push(HitRegion { rect: seen, action: Action::Wall(WallAction::Choose(pick.clone())), drag: false });
+             }
+         }
+@@ -491,9 +495,9 @@ mod tests {
+ 
+     #[test]
+     fn your_own_wallpaper_sits_under_the_newest() {
+-        let c = cards(&pics(3));
++        let c = cards(Section::Calm, &pics(3));
+         assert_eq!((&c[0], &c[1], c.len()), (&Pick::Picture("p0".into()), &Pick::Yours, 4));
+-        assert_eq!(cards(&[]), [Pick::Yours]);
++        assert_eq!(cards(Section::Calm, &[]), [Pick::Yours]);
+         let (a, b) = (card_rect(0, AREA, 0.0), card_rect(1, AREA, 0.0));
+         assert!(a.x == b.x && b.y == a.y + a.h + GAP && b.y + b.h <= AREA.y + AREA.h + 0.01);
+     }
+@@ -552,7 +556,7 @@ mod tests {
+         w.daily = Some(w.section);
+         w.current = Some(Pick::Picture("p0".into()));
+         shot::tab(PanelId::Wallpapers, |p, area, hits| {
+-            for (i, pick) in cards(&pics(9)).into_iter().enumerate() {
++            for (i, pick) in cards(Section::Calm, &pics(9)).into_iter().enumerate() {
+                 let look = shot::landscape(p, 320, 180, i);
+                 w.thumbs.insert(pick, look);
+             }
+diff --git a/src/wallpaper/sources.rs b/src/wallpaper/sources.rs
+index f56b7c7..1dd8640 100644
+--- a/src/wallpaper/sources.rs
++++ b/src/wallpaper/sources.rs
+@@ -34,11 +34,12 @@ pub enum Section {
+     Minimal,
+     Today,
+     Photos,
++    Live,
+ }
+ 
+ /// Every section with its name in config.toml and on its chip (English:
+ /// `tr` where shown).
+-pub const SECTIONS: [(Section, &str, &str); 9] = [
++pub const SECTIONS: [(Section, &str, &str); 10] = [
+     (Section::Calm, "calm", k!("Calm")),
+     (Section::Anime, "anime", k!("Anime")),
+     (Section::Ghibli, "ghibli", k!("Ghibli")),
+@@ -48,6 +49,7 @@ pub const SECTIONS: [(Section, &str, &str); 9] = [
+     (Section::Minimal, "minimal", k!("Minimal")),
+     (Section::Today, "today", k!("Today")),
+     (Section::Photos, "photos", k!("Photos")),
++    (Section::Live, "live", k!("Live")),
+ ];
+ 
+ impl Section {
+@@ -70,7 +72,7 @@ impl Section {
+             Section::Space => Some(("100", "space -women")),
+             Section::City => Some(("100", "cityscape -women")),
+             Section::Minimal => Some(("100", "minimalism -women")),
+-            Section::Today | Section::Photos => None,
++            Section::Today | Section::Photos | Section::Live => None,
+         }
+     }
+ 
+@@ -90,7 +92,7 @@ pub struct Picture {
+ /// Only plain names: an id becomes part of a path and of an address.
+ fn safe_id(id: &str) -> bool {
+     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+-    let known = ["OHR.", "wh-", "ps-"].iter().any(|p| id.starts_with(p));
++    let known = ["OHR.", "wh-", "ps-", "we-"].iter().any(|p| id.starts_with(p));
+     known && id.len() <= 120 && id.chars().all(plain) && !id.contains("..")
+ }
+ 

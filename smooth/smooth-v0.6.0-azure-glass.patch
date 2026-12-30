@@ -1,0 +1,404 @@
+diff --git a/crates/compose/src/glass.rs b/crates/compose/src/glass.rs
+index 7028044..4563105 100644
+--- a/crates/compose/src/glass.rs
++++ b/crates/compose/src/glass.rs
+@@ -68,10 +68,11 @@ fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+             let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
+             let (qx, qy) = (px - edge + corner, py - edge + corner);
+             let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
+-            // A wide soft fall-off plus a tight contact shadow.
+-            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
+-            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+-            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
++            // A wide soft fall-off plus a tight contact shadow, kept outside the glass so clear pills stay transparent.
++            let outside = if d <= 0.0 { 0.0 } else { (d / 1.5).clamp(0.0, 1.0) };
++            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.45;
++            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.22;
++            let a = ((soft + tight) * strength * outside).clamp(0.0, 1.0);
+             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+         }
+     }
+@@ -155,7 +156,7 @@ impl Glass {
+         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
+         line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
+-        shape.SetStrokeThickness(1.0)?;
++        shape.SetStrokeThickness(1.35)?;
+         rim.Shapes()?.Append(&shape)?;
+ 
+         let kids = root.Children()?;
+@@ -184,6 +185,20 @@ impl Glass {
+         })
+     }
+ 
++    pub fn set_backdrop_opacity(&self, a: f32) -> Result<()> {
++        self.backdrop.SetOpacity(a.clamp(0.0, 1.0))
++    }
++
++    pub fn set_tint(&self, top: Color, bot: Color) -> Result<()> {
++        let c = &self.gfx.compositor;
++        let tint = c.CreateLinearGradientBrush()?;
++        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
++        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
++        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(top))?)?;
++        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(bot))?)?;
++        self.tint.SetBrush(&tint)
++    }
++
+     /// For glass that lies on other glass. The live backdrop only knows what is behind the window, so
+     /// without this the text underneath would shine through. Call it before `style`.
+     pub fn over(&self) -> Result<()> {
+@@ -232,11 +247,14 @@ impl Glass {
+         // The wallpaper is drawn as if the sprite were the whole screen.
+         let expr = |e: &HSTRING| self.expr(e);
+         if let Backdrop::Wallpaper(_) = s.backdrop {
++            // Keep panels readable by default; the bar lowers this so the wallpaper shines through.
++            self.backdrop.SetOpacity((p.tint.0.a * 1.4).clamp(0.82, 1.0))?;
+             self.backdrop.StopAnimation(h!("Offset"))?;
+             self.backdrop.StopAnimation(h!("Size"))?;
+             self.backdrop.SetOffset(Vector3::default())?;
+             self.backdrop.SetSize(self.rim.Size()?)?;
+         } else {
++            self.backdrop.SetOpacity(1.0)?;
+             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
+         }
+@@ -251,7 +269,7 @@ impl Glass {
+         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
+-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
++        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.42)))?)?;
+         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+ 
+         self.shadow.SetBrush(&s.shadow)?;
+diff --git a/crates/compose/src/painter.rs b/crates/compose/src/painter.rs
+index 07af8fa..4d8f871 100644
+--- a/crates/compose/src/painter.rs
++++ b/crates/compose/src/painter.rs
+@@ -367,6 +367,15 @@ impl<'a> Painter<'a> {
+             let utf: Vec<u16> = s.encode_utf16().collect();
+             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
+             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
++            let luma = 0.2126 * t.color.r + 0.7152 * t.color.g + 0.0722 * t.color.b;
++            if luma > 0.35 && t.color.a > 0.35 {
++                if let Some(sb_drop) = self.brush(Color { r: 0.01, g: 0.04, b: 0.10, a: (t.color.a * 0.78).min(0.82) }) {
++                    self.dc.DrawTextLayout(v2(a.x, a.y + 1.0), &l, &sb_drop, D2D1_DRAW_TEXT_OPTIONS_CLIP);
++                }
++                if let Some(sb_glow) = self.brush(Color { r: 0.22, g: 0.74, b: 0.97, a: (t.color.a * 0.18).min(0.20) }) {
++                    self.dc.DrawTextLayout(v2(a.x, a.y - 0.3), &l, &sb_glow, D2D1_DRAW_TEXT_OPTIONS_CLIP);
++                }
++            }
+             self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+         }
+     }
+@@ -387,6 +396,13 @@ impl<'a> Painter<'a> {
+             let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
+             let mut buf = [0u16; 2];
+             let grow = a.inset(-size, -size);
++            let luma = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
++            if luma > 0.35 && col.a > 0.35 {
++                if let Some(sb_drop) = self.brush(Color { r: 0.01, g: 0.04, b: 0.10, a: (col.a * 0.72).min(0.76) }) {
++                    let sg = Rect { x: grow.x, y: grow.y + 1.0, w: grow.w, h: grow.h };
++                    self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(sg), &sb_drop, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
++                }
++            }
+             self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+         }
+     }
+diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
+index a8e1a50..82cd77c 100644
+--- a/crates/core/src/config.rs
++++ b/crates/core/src/config.rs
+@@ -455,7 +455,7 @@ impl Config {
+                 self.bar.order.insert(at.min(self.bar.order.len()), must);
+             }
+         }
+-        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
++        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.0, 0.95) } else { 0.62 };
+         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
+         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
+             self.look.accent.clear();
+diff --git a/crates/platform/src/stats.rs b/crates/platform/src/stats.rs
+index a7431e5..2872467 100644
+--- a/crates/platform/src/stats.rs
++++ b/crates/platform/src/stats.rs
+@@ -35,6 +35,7 @@ pub struct Stats {
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Process {
+     pub exe: String,
++    pub pids: Vec<u32>,
+     pub cpu: f32,
+     pub memory: u64,
+ }
+@@ -116,7 +117,7 @@ impl Sampler {
+         if self.top_at.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(5)) {
+             self.clear_top();
+         }
+-        let mut by_exe: HashMap<String, (f32, u64)> = HashMap::new();
++        let mut by_exe: HashMap<String, (f32, u64, Vec<u32>)> = HashMap::new();
+         let mut seen = HashMap::with_capacity(self.per_process.len());
+         let (_, total) = cpu_times();
+         let dt = total.saturating_sub(self.process_total).max(1);
+@@ -139,9 +140,10 @@ impl Sampler {
+                     let cpu = process_cpu(self.per_process.get(&pid).copied(), created, used, dt);
+                     seen.insert(pid, (created, used));
+                     if !exe.is_empty() {
+-                        let entry = by_exe.entry(exe).or_insert((0.0, 0));
++                        let entry = by_exe.entry(exe).or_insert((0.0, 0, Vec::new()));
+                         entry.0 += cpu;
+                         entry.1 += c.PrivateUsage as u64;
++                        entry.2.push(pid);
+                     }
+                 }
+                 more = Process32NextW(s, &mut e).is_ok();
+@@ -151,7 +153,7 @@ impl Sampler {
+         self.per_process = seen;
+         self.process_total = total;
+         self.top_at = Some(now);
+-        let mut out: Vec<Process> = by_exe.into_iter().map(|(exe, (cpu, memory))| Process { exe, cpu, memory }).collect();
++        let mut out: Vec<Process> = by_exe.into_iter().map(|(exe, (cpu, memory, pids))| Process { exe, pids, cpu, memory }).collect();
+         if by_memory {
+             out.sort_by_key(|p| std::cmp::Reverse(p.memory));
+         } else {
+diff --git a/crates/platform/src/wins.rs b/crates/platform/src/wins.rs
+index 3bf62bb..51c1a55 100644
+--- a/crates/platform/src/wins.rs
++++ b/crates/platform/src/wins.rs
+@@ -358,6 +358,26 @@ pub fn is_shell(pid: u32) -> bool {
+ pub fn end_task(pid: u32) -> bool {
+     !is_shell(pid) && end(pid)
+ }
++/// Find all running PIDs whose executable filename matches `exe_name` (case-insensitive).
++pub fn pids_by_name(exe_name: &str) -> Vec<u32> {
++    use windows::Win32::System::Diagnostics::ToolHelp::*;
++    let mut out = Vec::new();
++    unsafe {
++        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
++        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
++        let mut more = Process32FirstW(snap, &mut entry).is_ok();
++        while more {
++            let end_idx = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
++            let name = String::from_utf16_lossy(&entry.szExeFile[..end_idx]);
++            if name.eq_ignore_ascii_case(exe_name) && entry.th32ProcessID > 4 {
++                out.push(entry.th32ProcessID);
++            }
++            more = Process32NextW(snap, &mut entry).is_ok();
++        }
++        let _ = CloseHandle(snap);
++    }
++    out
++}
+ pub fn end(pid: u32) -> bool {
+     unsafe {
+         let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+diff --git a/crates/shapes/src/color.rs b/crates/shapes/src/color.rs
+index a3affce..37d2a63 100644
+--- a/crates/shapes/src/color.rs
++++ b/crates/shapes/src/color.rs
+@@ -148,27 +148,27 @@ pub struct Palette {
+ impl Palette {
+     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
+         let (h, _, _) = accent.hsl();
+-        let strength = strength.clamp(0.3, 0.95);
++        let strength = strength.clamp(0.0, 0.95);
+         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
+         if dark {
+             let base = Color::from_hsl(h, 0.16, 0.075);
+             let deep = Color::from_hsl(h, 0.20, 0.055);
+             Self {
+                 dark,
+-                text: rgb(0xf6f6f8),
+-                dim: Color::WHITE.alpha(0.66),
+-                faint: Color::WHITE.alpha(0.42),
+-                card: Color::WHITE.alpha(0.065),
+-                track: Color::WHITE.alpha(0.12),
+-                well: Color::WHITE.alpha(0.065),
+-                raised: Color::WHITE.alpha(0.17),
+-                glow: Color::WHITE.alpha(0.065),
+-                line: Color::WHITE.alpha(0.09),
++                text: rgb(0x7dd3fc),
++                dim: rgb(0xe0f2fe).alpha(0.96),
++                faint: rgb(0x5ec6f9).alpha(0.90),
++                card: Color::from_hsl(202.0, 0.55, 0.60).alpha(0.095),
++                track: Color::from_hsl(202.0, 0.48, 0.68).alpha(0.18),
++                well: Color::from_hsl(202.0, 0.42, 0.58).alpha(0.09),
++                raised: Color::from_hsl(202.0, 0.60, 0.72).alpha(0.24),
++                glow: Color::from_hsl(202.0, 0.75, 0.72).alpha(0.12),
++                line: Color::from_hsl(202.0, 0.62, 0.76).alpha(0.16),
+                 accent,
+                 on_accent,
+-                tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
+-                solid: Color::from_hsl(h, 0.10, 0.09),
+-                rim: Color::WHITE.alpha(0.16),
++                tint: (base.alpha(strength), deep.alpha(if strength <= 0.01 { 0.0 } else { (strength + 0.04).min(0.97) })),
++                solid: Color::from_hsl(208.0, 0.32, 0.08),
++                rim: rgb(0x7dd3fc).alpha(0.68),
+                 good: rgb(0x4ade80),
+                 warn: rgb(0xfbbf24),
+                 bad: rgb(0xf87171),
+diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
+index c413777..780da0b 100644
+--- a/crates/shell/src/acts.rs
++++ b/crates/shell/src/acts.rs
+@@ -124,6 +124,37 @@ impl App {
+                     self.say(tr("Windows did not allow it"), "");
+                 }
+             }
++            Act::EndProcesses(exe, pids) => {
++                let me = std::process::id();
++                let mut targets: Vec<u32> = pids.into_iter().filter(|p| *p != me).collect();
++                let file = exe.rsplit(['\\', '/']).next().unwrap_or(&exe);
++                let is_steam_helper = file.eq_ignore_ascii_case("steamwebhelper.exe");
++                if is_steam_helper {
++                    // Kill parent steam.exe first so it never respawns steamwebhelper or pops up the Steam window.
++                    for p in wins::pids_by_name("steam.exe") {
++                        if p != me && !targets.contains(&p) {
++                            targets.insert(0, p);
++                        }
++                    }
++                    // Also pick up any freshly spawned helper PIDs.
++                    for p in wins::pids_by_name("steamwebhelper.exe") {
++                        if p != me && !targets.contains(&p) {
++                            targets.push(p);
++                        }
++                    }
++                }
++                let killed = targets.iter().filter(|p| wins::end_task(**p)).count();
++                if killed == 0 && !targets.is_empty() {
++                    self.say(tr("Windows did not allow it"), &self.st.app_name(&exe));
++                } else {
++                    self.st.top.retain(|p| {
++                        !p.exe.eq_ignore_ascii_case(&exe)
++                            && !(is_steam_helper && p.exe.rsplit(['\\', '/']).next().is_some_and(|n| n.eq_ignore_ascii_case("steam.exe")))
++                    });
++                    self.dirty |= topic::STATS;
++                    self.after(Tick::Stats, 400);
++                }
++            }
+             Act::Window(h) => {
+                 self.close(false);
+                 wins::activate(h);
+diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
+index 9e1c238..8256271 100644
+--- a/crates/shell/src/render.rs
++++ b/crates/shell/src/render.rs
+@@ -618,7 +618,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
+     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
+     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
+         .iter()
+-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
++        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), pids: vec![], cpu: p.1, memory: p.2 << 20 })
+         .collect();
+     let utc = os::util::now();
+     let note = |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note {
+diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
+index 4514b94..e91cb0f 100644
+--- a/crates/shell/src/state.rs
++++ b/crates/shell/src/state.rs
+@@ -170,6 +170,7 @@ pub enum Act {
+     CloseApp(String),
+     EndTask(String),
+     EndProcess(u32),
++    EndProcesses(String, Vec<u32>),
+     Window(isize),
+     ShowDesktop,
+     CloseWindow(isize),
+diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
+index 0195fc0..ba423a5 100644
+--- a/crates/shell/src/surface.rs
++++ b/crates/shell/src/surface.rs
+@@ -789,6 +789,20 @@ pub struct Surface {
+     pub rect: Rect,
+ }
+ 
++fn apply_panel_frost(glass: &Glass, what: &What, pal: &smooth_core::color::Palette) -> Result<()> {
++    if matches!(what, What::Island(_)) {
++        // Keep taskbar islands crystal clear when tint is near 0.
++        glass.set_backdrop_opacity((pal.tint.0.a * 1.25).clamp(0.0, 1.0))?;
++    } else if pal.dark {
++        // Sweet-spot translucent deep-azure frosted glass: airy & see-through yet effortless to read.
++        let top = smooth_core::color::Color { r: 0.035, g: 0.068, b: 0.122, a: pal.tint.0.a.max(0.60) };
++        let bot = smooth_core::color::Color { r: 0.020, g: 0.042, b: 0.082, a: pal.tint.1.a.max(0.68) };
++        glass.set_backdrop_opacity(0.55)?;
++        glass.set_tint(top, bot)?;
++    }
++    Ok(())
++}
++
+ impl Surface {
+     /// `anchor`: the point that stays while the glass grows.
+     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+@@ -797,6 +811,7 @@ impl Surface {
+             glass.over()?;
+         }
+         glass.style(style, &cx.st.pal)?;
++        apply_panel_frost(&glass, what, &cx.st.pal)?;
+         glass.set_anchor(anchor.0, anchor.1)?;
+         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+         s.glass.move_to(s.shape(cx, r), None)?;
+@@ -858,6 +873,7 @@ impl Surface {
+     /// Colours or sizes changed: start over, without a transition.
+     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+         self.glass.style(style, &cx.st.pal)?;
++        apply_panel_frost(&self.glass, &self.what, &cx.st.pal)?;
+         for (p, _) in self.old.drain(..) {
+             p.remove(&self.glass);
+         }
+diff --git a/crates/shell/src/views/widgets.rs b/crates/shell/src/views/widgets.rs
+index 6fdf64c..9e195f0 100644
+--- a/crates/shell/src/views/widgets.rs
++++ b/crates/shell/src/views/widgets.rs
+@@ -27,7 +27,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
+             (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
+         }
+         What::Widget(i) => match i {
+-            Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
++            Island::Memory | Island::Cpu => (376.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
+             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
+             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
+@@ -180,6 +180,24 @@ fn share(v: f32) -> String {
+     let s = if p < 9.95 { format!("{p:.1}") } else { format!("{p:.0}") };
+     smooth_core::i18n::percent(if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s })
+ }
++fn protected_process(exe: &str) -> bool {
++    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_ascii_lowercase();
++    matches!(
++        name.as_str(),
++        "explorer.exe"
++            | "dwm.exe"
++            | "csrss.exe"
++            | "wininit.exe"
++            | "winlogon.exe"
++            | "lsass.exe"
++            | "services.exe"
++            | "smss.exe"
++            | "svchost.exe"
++            | "smooth.exe"
++            | "system"
++            | "registry"
++    )
++}
+ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
+     let (st, c) = (ui.st, ui.c);
+     ui.text(if memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);
+@@ -188,7 +206,17 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
+         let mut r = a.cut_top(38.0);
+         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
+         r.cut_left(10.0);
+-        ui.right(&if memory { bytes(p.memory) } else { share(p.cpu) }, r.cut_right(74.0), 12.5, 600, c.text);
++        let kill_slot = r.cut_right(30.0);
++        if !p.pids.is_empty() && !protected_process(&p.exe) {
++            let btn = kill_slot.center(24.0, 24.0);
++            ui.p.fill(btn, 12.0, c.bad.alpha(0.18));
++            ui.p.stroke(btn, 12.0, 1.0, c.bad.alpha(0.45));
++            ui.p.icon(g::CLOSE, btn, 10.5, c.bad);
++            let name = st.app_name(&p.exe);
++            ui.spot(btn, &format!("{} {}", tr("End task"), name), 12.0, Act::EndProcesses(p.exe.clone(), p.pids.clone()));
++        }
++        r.cut_right(6.0);
++        ui.right(&if memory { bytes(p.memory) } else { share(p.cpu) }, r.cut_right(70.0), 12.5, 600, c.text);
+         ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
+     }
+ }

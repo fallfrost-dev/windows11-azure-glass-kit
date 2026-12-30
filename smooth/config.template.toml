@@ -1,0 +1,98 @@
+[general]
+language = "auto"
+name = ""
+size = "normal"
+replace_taskbar = true
+win_key = true
+alt_tab = true
+media_keys = true
+clips_key = true
+clock = "auto"
+week_starts_monday = true
+welcomed = true
+updates = false
+
+[look]
+theme = "dark"
+glass = "wallpaper"
+tint = 0.0
+accent = "#38bdf8"
+font = ""
+style = "calm"
+speed = "normal"
+marquee = true
+album_colour = true
+
+[bar]
+edge = "bottom"
+order = [
+    "disk",
+    "memory",
+    "cpu",
+    "status",
+    "pill",
+    "apps",
+    "ai",
+]
+all_screens = true
+apps_on = "everywhere"
+floating_panels = true
+hide = "never"
+reserve_space = true
+icon_size = 28.0
+magnify = true
+middle_click_closes = false
+labels = true
+disk = "free"
+hidden_apps = []
+tray_pins = []
+
+[bar.icons]
+
+[home]
+media = true
+timer = true
+stash = true
+todo = true
+notifications = true
+calendar = true
+focus_minutes = 25
+
+[weather]
+units = "celsius"
+
+[search]
+engine = "google"
+files = true
+recent = true
+all_apps = true
+
+[alerts]
+do_not_disturb = true
+in_pill = false
+codes = false
+seconds = 6
+agents = "off"
+shots = true
+muted = []
+
+[games]
+step_aside = true
+exes = []
+
+[feeds]
+github = ""
+calendars = []
+clipboard = true
+
+[ai]
+t3 = true
+claude = true
+codex = false
+sources = []
+number = "fullest"
+count = "left"
+detail = "rings"
+warn = true
+
+[ai.accounts]

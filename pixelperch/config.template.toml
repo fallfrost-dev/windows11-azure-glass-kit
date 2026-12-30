@@ -1,0 +1,9 @@
+panels = ["music", "search", "ai", "calendar", "notes", "widgets", "wallpapers", "tools", "shelf", "taskmgr", "todo", "screentime", "clipboard", "notifications", "controls"]
+panels_version = 2
+
+[wallpapers]
+from = "live"
+daily = false
+
+[general]
+updates = false

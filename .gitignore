@@ -1,0 +1,7 @@
+target/
+*.bak
+*.log
+*.exe
+Icons/*.png
+.DS_Store
+Thumbs.db
